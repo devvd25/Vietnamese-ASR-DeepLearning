@@ -1,18 +1,21 @@
 {
   "manifest_version": 3,
   "name": "Vietnamese ASR Live Captions",
-  "version": "1.0.0",
-  "description": "Tạo phụ đề tiếng Việt realtime cho YouTube bằng hai model ASR chạy local.",
+  "version": "2.0.0",
+  "description": "Tạo phụ đề tiếng Việt realtime cho YouTube và tab web bằng hai model ASR chạy local (Wav2Vec2-Vietnamese & Whisper fine-tuned).",
   "minimum_chrome_version": "116",
   "permissions": [
     "activeTab",
     "offscreen",
+    "scripting",
     "storage",
     "tabCapture"
   ],
   "host_permissions": [
     "http://127.0.0.1:8765/*",
-    "https://www.youtube.com/*"
+    "https://www.youtube.com/*",
+    "https://m.youtube.com/*",
+    "https://music.youtube.com/*"
   ],
   "background": {
     "service_worker": "service-worker.js",
@@ -22,9 +25,21 @@
     "default_title": "Phụ đề YouTube realtime",
     "default_popup": "popup.html"
   },
+  "commands": {
+    "toggle-captions": {
+      "suggested_key": {
+        "default": "Alt+Shift+C"
+      },
+      "description": "Bật hoặc tắt phụ đề tiếng Việt realtime"
+    }
+  },
   "content_scripts": [
     {
-      "matches": ["https://www.youtube.com/*"],
+      "matches": [
+        "https://www.youtube.com/*",
+        "https://m.youtube.com/*",
+        "https://music.youtube.com/*"
+      ],
       "js": ["content.js"],
       "run_at": "document_idle"
     }

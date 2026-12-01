@@ -39,12 +39,12 @@ def is_allowed_extension_origin(origin: str | None) -> bool:
 
 
 def _new_words(previous: str, current: str) -> str:
-    """Remove an exact multi-word overlap between consecutive ASR windows."""
+    """Remove an exact word overlap (1..N words) between consecutive ASR windows."""
 
     previous_words = previous.split()
     current_words = current.split()
     max_overlap = min(len(previous_words), len(current_words))
-    for overlap in range(max_overlap, 1, -1):
+    for overlap in range(max_overlap, 0, -1):
         if previous_words[-overlap:] == current_words[:overlap]:
             return " ".join(current_words[overlap:])
     return current

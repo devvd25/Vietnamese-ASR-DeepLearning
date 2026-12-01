@@ -122,3 +122,54 @@ def test_preprocess_audio_converts_stereo_and_resamples() -> None:
     assert processed.ndim == 1
     assert len(processed) == 1600
     assert np.allclose(processed.mean(), 0.5, atol=0.02)
+
+
+def test_supported_audio_extensions_include_web_and_mobile_containers() -> None:
+    for ext in (".wav", ".flac", ".ogg", ".mp3", ".m4a", ".aac", ".webm", ".opus", ".mp4"):
+        assert ext in preprocessing.SUPPORTED_AUDIO_EXTENSIONS
+
+
+def test_load_audio_falls_back_to_ffmpeg_when_soundfile_cannot_decode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    m4a_path = tmp_path / "recording.m4a"
+    m4a_path.write_bytes(b"fake-m4a-container")
+    expected_pcm = np.linspace(-0.25, 0.25, 1600, dtype="<f4")
+
+    def fail_sf_read(*_args, **_kwargs):
+        raise RuntimeError("Format not recognised")
+
+    class FakeCompletedProcess:
+        returncode = 0
+        stdout = expected_pcm.tobytes()
+        stderr = b""
+
+    monkeypatch.setattr(preprocessing.sf, "read", fail_sf_read)
+    monkeypatch.setattr("shutil.which", lambda cmd: "ffmpeg" if cmd == "ffmpeg" else None)
+    monkeypatch.setattr(
+        "subprocess.run",
+        lambda *args, **kwargs: FakeCompletedProcess(),
+    )
+
+    audio, sample_rate = load_audio(m4a_path)
+
+    assert sample_rate == 16_000
+    assert audio.shape == (1600,)
+    assert np.allclose(audio, expected_pcm)
+
+
+def test_split_audio_chunks_prefers_silent_valley_near_chunk_limit() -> None:
+    sample_rate = 100
+    # 35 seconds total; speech everywhere except a quiet pause at 25.0s..25.5s
+    audio = np.full(35 * sample_rate, 0.25, dtype=np.float32)
+    audio[2500:2550] = 0.0001
+
+    chunks = preprocessing.split_audio_chunks(
+        audio, sample_rate=sample_rate, chunk_seconds=28.0
+    )
+
+    assert len(chunks) == 2
+    first_chunk = chunks[0]
+    assert 2490 <= len(first_chunk) <= 2560
+    assert sum(len(c) for c in chunks) == len(audio)
+

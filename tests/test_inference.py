@@ -79,6 +79,55 @@ def test_wav2vec2_decoder_loads_training_words_as_unigrams(
     ]
 
 
+def test_wav2vec2_decoder_augments_unigrams_with_domain_code_tokens(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manifest = tmp_path / "train.jsonl"
+    manifest.write_text(
+        json.dumps({"transcript": "xin chào các bạn"}, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    language_model = tmp_path / "vi_lm.bin"
+    language_model.write_bytes(b"test")
+    captured: dict[str, object] = {}
+
+    def fake_build(labels, **kwargs):
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setitem(
+        sys.modules,
+        "pyctcdecode",
+        SimpleNamespace(build_ctcdecoder=fake_build),
+    )
+
+    class Tokenizer:
+        def get_vocab(self):
+            return {"a": 0, "|": 1, "<pad>": 2}
+
+    processor = SimpleNamespace(tokenizer=Tokenizer())
+    model = SimpleNamespace(config=SimpleNamespace(vocab_size=3))
+
+    build_wav2vec2_decoder(
+        processor,
+        model,
+        {
+            "decoder": {
+                "enabled": True,
+                "language_model_path": str(language_model),
+                "unigrams_manifest": str(manifest),
+                "domain_codes": ["ST23D"],
+            }
+        },
+    )
+
+    unigrams = set(captured["unigrams"])  # type: ignore[arg-type]
+    for required_token in ("st23d", "este", "bade", "ét", "tê", "đê"):
+        assert required_token in unigrams
+
+
+
 def test_resolve_model_source_uses_declared_vietnamese_wav2vec2() -> None:
     config = {
         "wav2vec2_model": {"name": "org/wav2vec2-vietnamese"},

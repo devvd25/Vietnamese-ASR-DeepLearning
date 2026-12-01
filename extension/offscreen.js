@@ -1,3 +1,5 @@
+const TARGET_SAMPLE_RATE = 16000;
+
 let mediaStream = null;
 let audioContext = null;
 let sourceNode = null;
@@ -114,10 +116,10 @@ async function startCapture(message) {
   });
   audioContext = new AudioContext();
   await audioContext.audioWorklet.addModule("audio-worklet.js");
-  packetTargetSamples = Math.max(2048, Math.round(audioContext.sampleRate * 0.25));
+  packetTargetSamples = Math.max(1024, Math.round(TARGET_SAMPLE_RATE * 0.25));
   socket = new WebSocket(buildCaptionSocketUrl(message.serverUrl, {
     model: message.model,
-    sampleRate: audioContext.sampleRate,
+    sampleRate: TARGET_SAMPLE_RATE,
     chunkSeconds: message.chunkSeconds,
     learningEnabled: message.learningEnabled,
   }));
@@ -149,26 +151,28 @@ async function startCapture(message) {
   await notifyStatus("listening", `Đang nghe âm thanh · đoạn ${message.chunkSeconds} giây`);
 }
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-  if (message.target !== "offscreen") return false;
-  const operation = message.type === "start"
-    ? startCapture(message)
-    : message.type === "stop"
-      ? stopCapture()
-      : Promise.reject(new Error("Lệnh offscreen không hợp lệ."));
-  operation
-    .then(() => sendResponse({ ok: true }))
-    .catch(async (error) => {
-      await stopCapture({ announce: false });
-      const text = error?.message || "Không thể thu âm thanh tab.";
-      await chrome.runtime.sendMessage({
-        target: "service-worker",
-        type: "offscreen-event",
-        eventSource: "offscreen",
-        eventType: "error",
-        message: text,
-      }).catch(() => {});
-      sendResponse({ ok: false, error: text });
-    });
-  return true;
-});
+if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
+  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    if (message.target !== "offscreen") return false;
+    const operation = message.type === "start"
+      ? startCapture(message)
+      : message.type === "stop"
+        ? stopCapture()
+        : Promise.reject(new Error("Lệnh offscreen không hợp lệ."));
+    operation
+      .then(() => sendResponse({ ok: true }))
+      .catch(async (error) => {
+        await stopCapture({ announce: false });
+        const text = error?.message || "Không thể thu âm thanh tab.";
+        await chrome.runtime.sendMessage({
+          target: "service-worker",
+          type: "offscreen-event",
+          eventSource: "offscreen",
+          eventType: "error",
+          message: text,
+        }).catch(() => {});
+        sendResponse({ ok: false, error: text });
+      });
+    return true;
+  });
+}

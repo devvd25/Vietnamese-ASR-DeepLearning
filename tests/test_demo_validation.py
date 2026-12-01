@@ -342,3 +342,116 @@ def test_demo_exposes_required_model_pair_when_whisper_checkpoint_exists(
     ]
     assert "Mẫu ST23D đã được dùng" in status
     assert choices[1][0] == "PhoWhisper Base — ST23D supervised adaptation"
+
+
+def test_available_models_defaults_to_concise_syllabus_names(tmp_path: Path) -> None:
+    checkpoint = tmp_path / "best"
+    checkpoint.mkdir()
+    (checkpoint / "config.json").write_text("{}", encoding="utf-8")
+    config = {
+        "model": {},
+        "wav2vec2_model": {"name": "org/wav2vec2-vietnamese"},
+        "paths": {"best_checkpoint": str(checkpoint)},
+    }
+
+    choices, _ = _available_models(config)
+
+    assert choices == [
+        ("Wav2Vec2-Vietnamese", "wav2vec2_vietnamese"),
+        ("Whisper fine-tuned", "whisper_fine_tuned"),
+    ]
+
+
+def test_silent_audio_shows_clear_user_alert_instead_of_internal_server_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    audio_path = tmp_path / "silent.wav"
+    audio_path.write_bytes(b"RIFF")
+
+    class _AlwaysSilentTranscriber(Wav2Vec2Transcriber):
+        def __init__(self) -> None:
+            pass
+
+        def transcribe_array(self, audio, *, sample_rate: int, max_audio_seconds: float = 30.0):
+            raise RuntimeError("Mô hình Wav2Vec2 không sinh được transcript.")
+
+    config = {
+        "data": {"max_audio_seconds": 30},
+        "demo": {"chunk_seconds": 28},
+        "evaluation": {"generation_num_beams": 1},
+    }
+    monkeypatch.setattr(
+        gradio_app, "load_audio", lambda path: (np.zeros(100, dtype=np.float32), 10)
+    )
+    monkeypatch.setattr(gradio_app, "load_config", lambda path: config)
+    monkeypatch.setattr(
+        gradio_app, "_get_transcriber", lambda model_choice, config_path: _AlwaysSilentTranscriber()
+    )
+
+    transcript, file_info, timing, _ = gradio_app.transcribe_for_ui(
+        audio_path, "wav2vec2_vietnamese", ""
+    )
+
+    assert transcript == ""
+    assert "Lỗi nội bộ" not in file_info
+    assert "Không phát hiện tiếng nói" in file_info
+    assert "Chưa chạy suy luận" in timing
+
+
+def test_compare_models_for_ui_renders_side_by_side_comparison_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    audio_path = tmp_path / "sample.wav"
+    audio_path.write_bytes(b"RIFF")
+    config = {
+        "model": {"display_name": "Whisper fine-tuned"},
+        "wav2vec2_model": {"display_name": "Wav2Vec2-Vietnamese"},
+        "data": {"max_audio_seconds": 30},
+        "demo": {"chunk_seconds": 28},
+        "evaluation": {"generation_num_beams": 1},
+        "paths": {"best_checkpoint": str(tmp_path)},
+    }
+    (tmp_path / "config.json").write_text("{}", encoding="utf-8")
+
+    class _StubTranscriber(Wav2Vec2Transcriber):
+        def __init__(self, text: str, sec: float) -> None:
+            self._text = text
+            self._sec = sec
+
+        def transcribe_array(self, audio, *, sample_rate: int, max_audio_seconds: float = 30.0, **kwargs):
+            return {
+                "transcript": self._text,
+                "raw_transcript": self._text,
+                "text_normalization": [],
+                "decoder": "ctc_beam_search_4gram",
+                "duration_seconds": len(audio) / sample_rate,
+                "inference_seconds": self._sec,
+                "model_source": "stub",
+                "device": "cpu",
+                "confidence": 0.92,
+                "confidence_method": "mean_non_blank_frame_probability",
+            }
+
+    monkeypatch.setattr(
+        gradio_app, "load_audio", lambda path: (np.ones(80, dtype=np.float32), 10)
+    )
+    monkeypatch.setattr(gradio_app, "load_config", lambda path: config)
+    monkeypatch.setattr(
+        gradio_app,
+        "_get_transcriber",
+        lambda choice, cfg_path: _StubTranscriber(
+            "xin chào việt nam" if choice == "wav2vec2_vietnamese" else "xin chào các bạn",
+            0.12 if choice == "wav2vec2_vietnamese" else 0.35,
+        ),
+    )
+
+    comparison_html = gradio_app.compare_models_for_ui(
+        audio_path, "xin chào việt nam", config_path="config.yaml"
+    )
+
+    assert "Wav2Vec2-Vietnamese" in comparison_html
+    assert "Whisper fine-tuned" in comparison_html
+    assert "xin chào việt nam" in comparison_html
+    assert "xin chào các bạn" in comparison_html
+    assert "0.00%" in comparison_html
+

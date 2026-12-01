@@ -182,6 +182,27 @@ def test_realtime_session_overlaps_windows_and_emits_only_new_words() -> None:
     assert np.allclose(transcriber.calls[1][0][4_000:], 0.2)
 
 
+def test_realtime_session_deduplicates_single_word_boundary_overlap() -> None:
+    transcriber = _SequentialTranscriber(
+        ["xin chào", "chào các bạn hôm nay"]
+    )
+    session = RealtimeCaptionSession(
+        model_choice="wav2vec2_vietnamese",
+        sample_rate=8_000,
+        chunk_seconds=1.0,
+        overlap_seconds=0.5,
+        transcriber_loader=lambda _: transcriber,
+    )
+    first = session.ingest_pcm(np.full(8_000, 0.1, dtype="<f4").tobytes())
+    second = session.ingest_pcm(np.full(4_000, 0.2, dtype="<f4").tobytes())
+
+    assert first is not None and first["text"] == "xin chào"
+    assert second is not None
+    assert second["text"] == "các bạn hôm nay"
+    assert second["window_text"] == "chào các bạn hôm nay"
+
+
+
 @pytest.mark.parametrize(
     ("model_choice", "sample_rate", "chunk_seconds", "message"),
     [

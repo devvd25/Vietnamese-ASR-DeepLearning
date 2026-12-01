@@ -60,7 +60,7 @@ with sync_playwright() as playwright:
     model_select = page.get_by_role("combobox", name="Mô hình nhận dạng")
     model_select.click()
     page.get_by_role(
-        "option", name="PhoWhisper Base — ST23D supervised adaptation"
+        "option", name="Whisper fine-tuned"
     ).click()
     page.get_by_role("button", name="Nhận dạng tiếng nói").click()
     page.get_by_text("xin chờ tất cả", exact=False).wait_for(timeout=180_000)

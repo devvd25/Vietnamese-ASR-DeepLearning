@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import shutil
+import subprocess
 import unicodedata
 from collections.abc import Mapping
 from pathlib import Path
@@ -12,13 +14,48 @@ import numpy as np
 import soundfile as sf
 from scipy.signal import resample_poly
 
-SUPPORTED_AUDIO_EXTENSIONS = {".wav", ".flac", ".ogg", ".mp3", ".m4a"}
+SUPPORTED_AUDIO_EXTENSIONS = {
+    ".wav",
+    ".flac",
+    ".ogg",
+    ".mp3",
+    ".m4a",
+    ".aac",
+    ".webm",
+    ".opus",
+    ".mp4",
+}
+
+SPOKEN_CODE_UNIGRAMS = (
+    "este",
+    "bade",
+    "ét",
+    "tê",
+    "đê",
+    "bờ",
+    "bơ",
+    "dê",
+    "ây",
+    "bi",
+    "xi",
+    "đi",
+    "ép",
+    "gi",
+    "hát",
+    "ca",
+    "em",
+    "en",
+    "pi",
+    "quy",
+    "ích",
+    "vê",
+)
 
 _SPOKEN_CODE_ALIASES = {
     "a": ("a",),
     "b": ("b", "be"),
     "c": ("c", "ce", "xe"),
-    "d": ("d", "de"),
+    "d": ("d", "de", "ze"),
     "e": ("e",),
     "f": ("f", "ep"),
     "g": ("g", "ge", "go"),
@@ -36,7 +73,7 @@ _SPOKEN_CODE_ALIASES = {
     # ASR đôi khi nuốt âm /s/ đầu trong cách đọc mã "ST...". Alias rỗng chỉ
     # được xét sau ngữ cảnh lớp/mã và chỉ cho mã đã khai báo trước.
     "s": ("s", "es", "et", "ay", "e", ""),
-    "t": ("t", "te"),
+    "t": ("t", "te", "ta"),
     "u": ("u",),
     "v": ("v", "ve"),
     "w": ("w", "vekep"),
@@ -169,8 +206,49 @@ def normalize_domain_phrases(
     return " ".join(words), replacements
 
 
+def _decode_audio_with_ffmpeg(
+    path: Path, *, target_sample_rate: int = 16_000
+) -> tuple[np.ndarray, int]:
+    """Giải mã dự phòng qua FFmpeg cho các container như M4A, WEBM, MP4, AAC, OPUS."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        raise ValueError(
+            f"Không tìm thấy FFmpeg để giải mã định dạng {path.suffix}."
+        )
+    result = subprocess.run(
+        [
+            ffmpeg_bin,
+            "-nostdin",
+            "-v",
+            "error",
+            "-i",
+            str(path),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            str(target_sample_rate),
+            "-f",
+            "f32le",
+            "pipe:1",
+        ],
+        capture_output=True,
+        check=False,
+        timeout=120,
+    )
+    if (
+        result.returncode != 0
+        or not result.stdout
+        or len(result.stdout) % np.dtype("<f4").itemsize != 0
+    ):
+        detail = result.stderr.decode("utf-8", errors="ignore").strip()
+        raise ValueError(detail or "FFmpeg không trích xuất được luồng PCM hợp lệ.")
+    audio = np.frombuffer(result.stdout, dtype="<f4").astype(np.float32, copy=True)
+    return audio, target_sample_rate
+
+
 def load_audio(audio_path: str | Path) -> tuple[np.ndarray, int]:
-    """Đọc audio cục bộ thành float32; báo lỗi rõ ràng với file không hợp lệ."""
+    """Đọc audio cục bộ thành float32; tự động fallback sang FFmpeg nếu cần."""
     path = Path(audio_path).expanduser()
     if not path.is_file():
         raise FileNotFoundError(f"Không tìm thấy tệp âm thanh: {path}")
@@ -180,14 +258,74 @@ def load_audio(audio_path: str | Path) -> tuple[np.ndarray, int]:
         raise ValueError(f"Không hỗ trợ định dạng âm thanh: {path.suffix}")
     try:
         audio, sample_rate = sf.read(path, dtype="float32", always_2d=False)
-    except Exception as exc:
-        raise ValueError(f"Không thể đọc tệp âm thanh {path.name}: {exc}") from exc
+    except Exception as sf_exc:
+        try:
+            audio, sample_rate = _decode_audio_with_ffmpeg(path)
+        except Exception as ffmpeg_exc:
+            raise ValueError(
+                f"Không thể đọc tệp âm thanh {path.name}: {sf_exc} ({ffmpeg_exc})"
+            ) from sf_exc
     audio = np.asarray(audio, dtype=np.float32)
     if audio.size == 0 or sample_rate <= 0:
         raise ValueError(f"Tệp âm thanh không có dữ liệu hợp lệ: {path}")
     if not np.isfinite(audio).all():
         raise ValueError(f"Tệp âm thanh chứa giá trị NaN/Inf: {path}")
     return audio, int(sample_rate)
+
+
+def split_audio_chunks(
+    audio: np.ndarray,
+    *,
+    sample_rate: int,
+    chunk_seconds: float = 28.0,
+    min_chunk_ratio: float = 0.75,
+) -> list[np.ndarray]:
+    """Chia audio dài thành các đoạn không quá ``chunk_seconds``, ưu tiên cắt ở khoảng lặng."""
+    if sample_rate <= 0:
+        raise ValueError("Sample rate phải là số dương.")
+    if not 0 < chunk_seconds <= 30:
+        raise ValueError("demo.chunk_seconds phải lớn hơn 0 và không quá 30 giây.")
+    samples = np.asarray(audio)
+    if len(samples) == 0:
+        raise ValueError("Audio rỗng.")
+
+    max_samples = max(1, int(round(sample_rate * chunk_seconds)))
+    min_samples = max(1, int(round(max_samples * min_chunk_ratio)))
+    frame_samples = max(1, int(round(sample_rate * 0.2)))
+    chunks: list[np.ndarray] = []
+    start = 0
+    total = len(samples)
+
+    while start < total:
+        remaining = total - start
+        if remaining <= max_samples:
+            chunks.append(samples[start:total])
+            break
+        search_start = start + min_samples
+        search_end = start + max_samples
+        window = samples[search_start:search_end]
+        if len(window) >= frame_samples * 2:
+            best_split = search_end
+            best_rms = float("inf")
+            max_rms = 0.0
+            for offset in range(0, len(window) - frame_samples + 1, max(1, frame_samples // 2)):
+                frame = np.asarray(window[offset : offset + frame_samples], dtype=np.float64)
+                rms = float(np.sqrt(np.mean(np.square(frame))))
+                if rms > max_rms:
+                    max_rms = rms
+                if rms < best_rms:
+                    best_rms = rms
+                    best_split = search_start + offset + frame_samples // 2
+            # Chỉ chọn điểm cắt khoảng lặng nếu vùng đó thực sự nhỏ hơn mức năng lượng đỉnh.
+            split_at = best_split if best_rms < max_rms * 0.65 else search_end
+        else:
+            split_at = search_end
+        if split_at <= start:
+            split_at = search_end
+        chunks.append(samples[start:split_at])
+        start = split_at
+
+    return chunks
 
 
 def preprocess_audio(

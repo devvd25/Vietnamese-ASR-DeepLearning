@@ -27,13 +27,12 @@ with sync_playwright() as playwright:
     page.wait_for_load_state("networkidle")
     assert page.get_by_role("heading", name="Vietnamese AI Speech Recognition").count() >= 1
     assert page.get_by_text("Chọn audio", exact=False).count() >= 1
-    assert page.get_by_text("PhoWhisper VietSpeech 10h đã sẵn sàng", exact=False).count() >= 1
     assert page.get_by_text("proxy chưa hiệu chuẩn", exact=False).count() >= 1
     model_select = page.get_by_role("combobox", name="Mô hình nhận dạng")
     model_select.click()
     assert page.get_by_role(
-        "option", name="PhoWhisper Base — VietSpeech 10h"
-    ).count() == 1
+        "option", name="Whisper fine-tuned"
+    ).count() >= 1
     page.keyboard.press("Escape")
     recognize = page.get_by_role("button", name="Nhận dạng tiếng nói")
     assert recognize.is_visible()

@@ -145,3 +145,23 @@ test("offscreen events are translated for the YouTube content script", async () 
     },
   });
 });
+
+test("audio-worklet downsamples 48kHz audio to 16kHz and service-worker formats SRT & cleans up on tab close", async () => {
+  globalThis.AudioWorkletProcessor = class {};
+  globalThis.registerProcessor = () => {};
+  const workletModule = await import(`../../extension/audio-worklet.js?test=${Date.now()}`);
+  assert.equal(typeof workletModule.downsampleBuffer, "function");
+  const input48k = new Float32Array(480).fill(0.5);
+  const output16k = workletModule.downsampleBuffer(input48k, 48000, 16000);
+  assert.equal(output16k.length, 160);
+  assert.ok(Math.abs(output16k[0] - 0.5) < 1e-5);
+
+  const swModule = await import(`../../extension/service-worker.js?srt=${Date.now()}`);
+  assert.equal(typeof swModule.formatSrtFromHistory, "function");
+  const srt = swModule.formatSrtFromHistory([
+    { sequence: 1, start_seconds: 0, end_seconds: 4, text: "xin chào các bạn" },
+    { sequence: 2, start_seconds: 4, end_seconds: 8.5, text: "đây là môn học sâu" },
+  ]);
+  assert.ok(srt.includes("1\n00:00:00,000 --> 00:00:04,000\nxin chào các bạn"));
+  assert.ok(srt.includes("2\n00:00:04,000 --> 00:00:08,500\nđây là môn học sâu"));
+});

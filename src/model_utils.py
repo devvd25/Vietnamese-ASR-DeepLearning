@@ -66,6 +66,10 @@ def load_whisper_components(
     processor = WhisperProcessor.from_pretrained(
         model_source, language=language, task=task, revision=revision
     )
+    if hasattr(processor, "tokenizer") and hasattr(
+        processor.tokenizer, "clean_up_tokenization_spaces"
+    ):
+        processor.tokenizer.clean_up_tokenization_spaces = False
     model = WhisperForConditionalGeneration.from_pretrained(
         model_source, revision=revision
     )

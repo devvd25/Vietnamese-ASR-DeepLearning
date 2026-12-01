@@ -19,6 +19,7 @@ from src.preprocessing import (
     SUPPORTED_AUDIO_EXTENSIONS,
     load_audio,
     normalize_transcript,
+    split_audio_chunks,
 )
 
 MAX_AUDIO_FILE_BYTES = 100 * 1024 * 1024
@@ -27,6 +28,8 @@ Runtime = Literal["local", "space"]
 
 RECOGNIZE_LABEL = "Nhận dạng tiếng nói"
 RECOGNIZING_LABEL = "Đang nhận dạng…"
+COMPARE_LABEL = "So sánh cả 2 mô hình"
+COMPARING_LABEL = "Đang so sánh 2 mô hình…"
 EMPTY_FILE_INFO = '<p class="file-meta file-meta-empty">Chưa chọn tệp âm thanh.</p>'
 
 LABEL_LATENCY = "Thời gian suy luận"
@@ -293,13 +296,16 @@ def _get_transcriber(model_choice: str, config_path: str):
 
 
 def _available_models(config: dict[str, Any]) -> tuple[list[tuple[str, str]], str]:
-    choices = [("Wav2Vec2 — Vietnamese 250h", "wav2vec2_vietnamese")]
+    wav2vec2_display = str(
+        config.get("wav2vec2_model", {}).get("display_name", "Wav2Vec2-Vietnamese")
+    )
+    choices = [(wav2vec2_display, "wav2vec2_vietnamese")]
     checkpoint = Path(config["paths"]["best_checkpoint"])
     if checkpoint.is_dir() and (checkpoint / "config.json").is_file():
         model_config = config.get("model", {})
         display_name = str(
             model_config.get(
-                "display_name", "PhoWhisper Base — VIVOS + Common Voice VI 21"
+                "display_name", "Whisper fine-tuned"
             )
         )
         choices.append(
@@ -308,12 +314,12 @@ def _available_models(config: dict[str, Any]) -> tuple[list[tuple[str, str]], st
         status = str(
             model_config.get(
                 "adaptation_disclosure",
-                "PhoWhisper Base fine-tuned đã sẵn sàng; có thể so sánh đủ hai model.",
+                "Whisper fine-tuned đã sẵn sàng; có thể so sánh đủ hai model.",
             )
         )
     else:
         status = (
-            "Chưa có checkpoint Whisper fine-tuned hợp lệ. Demo hiện chỉ có Wav2Vec2; "
+            "Chưa có checkpoint Whisper fine-tuned hợp lệ. Demo hiện chỉ có Wav2Vec2-Vietnamese; "
             "chạy scripts/train_model.py để tạo model thứ hai."
         )
     return choices, status
@@ -327,21 +333,17 @@ def _transcribe_in_chunks(
     chunk_seconds: float,
     transcribe_kwargs: dict[str, Any],
 ) -> dict[str, Any]:
-    """Suy luận audio dài theo từng cửa sổ và ghép kết quả theo thứ tự."""
-    if sample_rate <= 0:
-        raise ValueError("Sample rate phải là số dương.")
-    if not 0 < chunk_seconds <= 30:
-        raise ValueError("demo.chunk_seconds phải lớn hơn 0 và không quá 30 giây.")
-    if len(audio) == 0:
-        raise ValueError("Audio rỗng.")
-
-    chunk_size = max(1, int(round(sample_rate * chunk_seconds)))
+    """Suy luận audio dài theo từng cửa sổ (ưu tiên cắt ở khoảng lặng) và ghép kết quả."""
+    audio_chunks = split_audio_chunks(
+        audio,
+        sample_rate=sample_rate,
+        chunk_seconds=chunk_seconds,
+    )
     outputs = []
     chunk_count = 0
     silent_chunk_count = 0
-    for start in range(0, len(audio), chunk_size):
+    for chunk in audio_chunks:
         chunk_count += 1
-        chunk = audio[start : start + chunk_size]
         try:
             outputs.append(
                 transcriber.transcribe_array(
@@ -356,7 +358,7 @@ def _transcribe_in_chunks(
                 raise
             silent_chunk_count += 1
     if not outputs:
-        raise RuntimeError("Mô hình không sinh được transcript cho audio này.")
+        raise ValueError("Không phát hiện tiếng nói rõ ràng trong tệp âm thanh.")
 
     durations = [float(output["duration_seconds"]) for output in outputs]
     confidences = [output.get("confidence") for output in outputs]
@@ -482,21 +484,96 @@ def make_transcribe_handler(
     return handler
 
 
+def compare_models_for_ui(
+    audio_path: str | Path | None,
+    reference_text: str,
+    config_path: str = "config.yaml",
+) -> str:
+    """Chạy đối chiếu trực tiếp Wav2Vec2-Vietnamese và Whisper fine-tuned trên cùng audio."""
+    try:
+        path = validate_audio_input(audio_path)
+        config = load_config(config_path)
+        audio, sample_rate = load_audio(path)
+        duration = len(audio) / sample_rate
+        chunk_seconds = float(config.get("demo", {}).get("chunk_seconds", 28.0))
+        model_choices, _ = _available_models(config)
+        has_ref = bool(reference_text and reference_text.strip())
+        normalized_ref = normalize_transcript(reference_text) if has_ref else ""
+
+        rows_html: list[str] = []
+        for display_name, model_choice in model_choices:
+            transcriber = _get_transcriber(model_choice, str(Path(config_path).resolve()))
+            if model_choice == "wav2vec2_vietnamese" or isinstance(transcriber, Wav2Vec2Transcriber):
+                transcribe_kwargs: dict[str, Any] = {}
+            else:
+                eval_cfg = config.get("evaluation", {})
+                transcribe_kwargs = {
+                    "num_beams": int(eval_cfg.get("generation_num_beams", 1)),
+                    "max_length": int(eval_cfg.get("max_length", 225)),
+                    "no_repeat_ngram_size": int(eval_cfg.get("no_repeat_ngram_size", 3)),
+                    "repetition_penalty": float(eval_cfg.get("repetition_penalty", 1.05)),
+                }
+            output = _transcribe_in_chunks(
+                transcriber,
+                audio,
+                sample_rate=sample_rate,
+                chunk_seconds=chunk_seconds,
+                transcribe_kwargs=transcribe_kwargs,
+            )
+            transcript_text = str(output["transcript"])
+            sec = float(output["inference_seconds"])
+            rtf = sec / duration if duration > 0 else 0.0
+            conf = output.get("confidence")
+            conf_str = f"{100 * float(conf):.2f}%" if conf is not None and math.isfinite(float(conf)) else "N/A"
+            if has_ref:
+                wer = calculate_wer(normalized_ref, transcript_text)
+                cer = calculate_cer(normalized_ref, transcript_text)
+                wer_str = f"{100 * wer:.2f}% ({wer:.4f})"
+                cer_str = f"{100 * cer:.2f}% ({cer:.4f})"
+            else:
+                wer_str = "N/A"
+                cer_str = "N/A"
+            rows_html.append(
+                "<tr>"
+                f"<td><strong>{html.escape(display_name)}</strong></td>"
+                f"<td>{html.escape(transcript_text)}</td>"
+                f"<td class=\"num\">{sec:.3f}s ({rtf:.2f}x)</td>"
+                f"<td class=\"num\">{html.escape(conf_str)}</td>"
+                f"<td class=\"num\">{html.escape(wer_str)}</td>"
+                f"<td class=\"num\">{html.escape(cer_str)}</td>"
+                "</tr>"
+            )
+        return (
+            '<section class="comparison-panel" aria-label="Bảng so sánh 2 mô hình">'
+            "<h3>Đối chiếu trực tiếp 2 mô hình trên cùng tệp âm thanh</h3>"
+            '<div class="comparison-table-wrap">'
+            '<table class="comparison-table">'
+            "<thead><tr>"
+            "<th>Mô hình</th><th>Văn bản nhận dạng</th><th>Độ trễ (RTF)</th>"
+            "<th>Độ tin cậy</th><th>WER</th><th>CER</th>"
+            "</tr></thead>"
+            f"<tbody>{''.join(rows_html)}</tbody>"
+            "</table></div></section>"
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        return _alert_html(f"Không thể so sánh: {exc}")
+    except Exception:  # noqa: BLE001
+        return _alert_html("Không thể so sánh: Lỗi nội bộ khi chạy hai mô hình.")
+
+
 CLAY_SHADOW = (
-    "10px 10px 24px rgba(166, 112, 76, .16), -8px -8px 20px rgba(255, 255, 255, .95), "
-    "inset 2px 2px 4px rgba(255, 255, 255, .8), inset -4px -4px 8px rgba(166, 112, 76, .08)"
+    "0 1px 3px rgba(15, 23, 42, .06), 0 4px 12px rgba(15, 23, 42, .04)"
 )
 CLAY_SHADOW_PRESSED = (
-    "inset 4px 4px 10px rgba(120, 60, 20, .22), inset -3px -3px 8px rgba(255, 255, 255, .45)"
+    "inset 0 2px 4px rgba(15, 23, 42, .12)"
 )
 CLAY_SHADOW_INSET = (
-    "inset 3px 3px 7px rgba(166, 112, 76, .12), inset -3px -3px 7px rgba(255, 255, 255, .9)"
+    "inset 0 1px 2px rgba(15, 23, 42, .05)"
 )
 CLAY_PAGE_BACKGROUND = (
-    "radial-gradient(circle at 6% 10%, rgba(255, 159, 67, .22), transparent 30%), "
-    "radial-gradient(circle at 94% 6%, rgba(251, 113, 133, .16), transparent 28%), "
-    "radial-gradient(circle at 88% 72%, rgba(125, 211, 252, .18), transparent 32%), "
-    "#FFF7EE"
+    "radial-gradient(circle at 8% 10%, rgba(37, 99, 235, .06), transparent 32%), "
+    "radial-gradient(circle at 92% 8%, rgba(14, 165, 233, .05), transparent 30%), "
+    "#F8FAFC"
 )
 
 # Gradio 6 follows the browser locale and has no built-in Vietnamese pack.
@@ -605,38 +682,37 @@ VIETNAMESE_UI_JS = r"""
 CLAY_CSS = """
 :root {
   color-scheme: light;
-  --clay-bg: #FFF7EE;
-  --clay-surface: #FFFDF9;
-  --clay-tray: #FFFBF5;
-  --clay-edge: rgba(166, 112, 76, .14);
-  --clay-ink: #2D2433;
-  --clay-ink-muted: #6B5E57;
-  --clay-orange: #FF9F43;
-  --clay-orange-deep: #FF7A59;
-  --clay-on-orange: #3B1D0B;
-  --clay-orange-ink: #9A3412;
-  --clay-orange-tint: #FFE9D6;
-  --clay-coral: #E8505B;
-  --clay-sky-tint: #E0F4FF;
-  --clay-sky-ink: #075985;
-  --clay-lilac-tint: #F1ECFF;
-  --clay-lilac-ink: #4C1D95;
-  --clay-mint-tint: #E3FBF1;
+  --clay-bg: #F8FAFC;
+  --clay-surface: #FFFFFF;
+  --clay-tray: #F8FAFC;
+  --clay-edge: #E2E8F0;
+  --clay-ink: #0F172A;
+  --clay-ink-muted: #475569;
+  --clay-orange: #2563EB;
+  --clay-orange-deep: #1D4ED8;
+  --clay-on-orange: #FFFFFF;
+  --clay-orange-ink: #1E40AF;
+  --clay-orange-tint: #EFF6FF;
+  --clay-coral: #2563EB;
+  --clay-sky-tint: #EFF6FF;
+  --clay-sky-ink: #1E40AF;
+  --clay-lilac-tint: #F1F5F9;
+  --clay-lilac-ink: #0F172A;
+  --clay-mint-tint: #ECFDF5;
   --clay-mint-ink: #065F46;
-  --clay-rose-tint: #FFE8EC;
-  --clay-rose-ink: #9F1239;
-  --clay-butter-tint: #FFF6D6;
-  --clay-butter-ink: #78350F;
-  --clay-focus: #7C2D12;
-  --clay-radius-xl: 28px;
-  --clay-radius-lg: 22px;
-  --clay-radius-md: 16px;
+  --clay-rose-tint: #FEF2F2;
+  --clay-rose-ink: #991B1B;
+  --clay-butter-tint: #FFFBEB;
+  --clay-butter-ink: #92400E;
+  --clay-focus: #1D4ED8;
+  --clay-radius-xl: 16px;
+  --clay-radius-lg: 12px;
+  --clay-radius-md: 10px;
   --clay-shadow: SHADOW;
-  --clay-shadow-soft: 6px 6px 14px rgba(166, 112, 76, .12), -5px -5px 12px rgba(255, 255, 255, .9),
-    inset 1px 1px 3px rgba(255, 255, 255, .8);
+  --clay-shadow-soft: 0 1px 2px rgba(15, 23, 42, .05);
   --clay-shadow-pressed: PRESSED;
   --clay-shadow-inset: INSET;
-  --clay-heading: "Nunito", "Be Vietnam Pro", system-ui, sans-serif;
+  --clay-heading: "Inter", "Be Vietnam Pro", system-ui, sans-serif;
 }
 .gradio-container {
   width: min(100%, 1200px) !important;
@@ -728,9 +804,9 @@ footer { display: none !important; }
 #asr-root .hero-visual {
   position: relative;
   padding: 44px 28px;
-  border: 1.5px solid var(--clay-edge);
+  border: 1px solid var(--clay-edge);
   border-radius: var(--clay-radius-xl);
-  background: linear-gradient(145deg, #FFE3CC 0%, #FDE2EA 52%, #E4EEFF 100%);
+  background: linear-gradient(145deg, #EFF6FF 0%, #F8FAFC 52%, #F0FDF4 100%);
   box-shadow: var(--clay-shadow);
 }
 #asr-root .hero-visual svg { display: block; width: 100%; height: auto; }
@@ -866,7 +942,47 @@ footer { display: none !important; }
 #asr-root .metric-lilac { background: var(--clay-lilac-tint); color: var(--clay-lilac-ink); }
 #asr-root .metric-success { background: var(--clay-mint-tint); color: var(--clay-mint-ink); }
 #asr-root .metric-danger { background: var(--clay-rose-tint); color: var(--clay-rose-ink); }
-#asr-root .metric-muted { background: #FBF5EE; color: var(--clay-ink-muted); }
+#asr-root .metric-muted { background: #F8FAFC; color: var(--clay-ink-muted); }
+#asr-root .secondary-action {
+  min-height: 48px !important;
+  font-size: .95rem !important;
+  font-weight: 700 !important;
+  border: 1.5px solid var(--clay-edge) !important;
+  background: var(--clay-surface) !important;
+  color: var(--clay-ink) !important;
+  touch-action: manipulation;
+}
+#asr-root .secondary-action:hover { border-color: var(--clay-orange) !important; color: var(--clay-orange-ink) !important; }
+#asr-root .comparison-panel {
+  margin-top: 8px;
+  padding: 18px;
+  border: 1px solid var(--clay-edge);
+  border-radius: var(--clay-radius-lg);
+  background: var(--clay-tray);
+}
+#asr-root .comparison-panel h3 { margin: 0 0 12px; font-size: 1.05rem; font-weight: 700; color: var(--clay-ink); }
+#asr-root .comparison-table-wrap { overflow-x: auto; }
+#asr-root .comparison-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: .925rem;
+  background: var(--clay-surface);
+  border-radius: 10px;
+  overflow: hidden;
+}
+#asr-root .comparison-table th, #asr-root .comparison-table td {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--clay-edge);
+  text-align: left;
+  vertical-align: top;
+}
+#asr-root .comparison-table th {
+  background: #F1F5F9;
+  color: var(--clay-ink);
+  font-weight: 700;
+  white-space: nowrap;
+}
+#asr-root .comparison-table td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
 #asr-root .run-metadata, #asr-root .normalization-note, #asr-root .metric-summary {
   grid-column: 1 / -1;
   margin: 0 !important;
@@ -940,57 +1056,56 @@ footer { display: none !important; }
 
 # Thanh sóng âm trang trí trong hero; chiều cao cố định để render giống nhau mọi lần.
 _WAVE_HEIGHTS = (28, 52, 86, 64, 112, 74, 128, 96, 58, 104, 136, 82, 118, 66, 92, 44, 76, 36)
-_WAVE_COLORS = ("#FF9F43", "#FB7185", "#38BDF8", "#A78BFA")
+_WAVE_COLORS = ("#2563EB", "#0284C7", "#0D9488", "#4F46E5")
 
 
 def build_theme():
     import gradio as gr
 
     theme = gr.themes.Base(
-        primary_hue="orange",
-        secondary_hue="rose",
-        neutral_hue="stone",
+        primary_hue="blue",
+        secondary_hue="slate",
+        neutral_hue="slate",
         font=[
+            gr.themes.GoogleFont("Inter", weights=(400, 500, 600, 700, 800)),
             gr.themes.GoogleFont("Be Vietnam Pro", weights=(400, 500, 600, 700)),
-            gr.themes.GoogleFont("Nunito", weights=(700, 800)),
             "system-ui",
             "sans-serif",
         ],
     ).set(
         body_background_fill=CLAY_PAGE_BACKGROUND,
-        body_text_color="#2D2433",
-        body_text_color_subdued="#6B5E57",
-        block_background_fill="#FFFBF5",
-        block_border_color="rgba(166, 112, 76, .14)",
-        block_border_width="1.5px",
-        block_radius="22px",
+        body_text_color="#0F172A",
+        body_text_color_subdued="#475569",
+        block_background_fill="#FFFFFF",
+        block_border_color="#E2E8F0",
+        block_border_width="1px",
+        block_radius="12px",
         block_shadow=CLAY_SHADOW_INSET,
-        block_label_background_fill="#FFE9D6",
-        block_label_text_color="#9A3412",
+        block_label_background_fill="#EFF6FF",
+        block_label_text_color="#1E40AF",
         block_label_border_width="0px",
-        block_label_radius="12px",
-        block_title_text_color="#6B5E57",
+        block_label_radius="8px",
+        block_title_text_color="#334155",
         input_background_fill="#FFFFFF",
         input_background_fill_focus="#FFFFFF",
-        input_border_color="rgba(166, 112, 76, .18)",
-        input_border_color_focus="#FF9F43",
-        input_radius="16px",
+        input_border_color="#CBD5E1",
+        input_border_color_focus="#2563EB",
+        input_radius="10px",
         input_shadow="none",
-        button_large_radius="16px",
-        button_medium_radius="14px",
-        button_primary_background_fill="linear-gradient(135deg, #FF9F43, #FF7A59)",
-        button_primary_background_fill_hover="linear-gradient(135deg, #FFAD5C, #FF8A6B)",
+        button_large_radius="10px",
+        button_medium_radius="8px",
+        button_primary_background_fill="#2563EB",
+        button_primary_background_fill_hover="#1D4ED8",
         button_primary_border_color="transparent",
         button_primary_border_color_hover="transparent",
-        button_primary_text_color="#3B1D0B",
-        button_primary_text_color_hover="#3B1D0B",
+        button_primary_text_color="#FFFFFF",
+        button_primary_text_color_hover="#FFFFFF",
         button_primary_shadow=CLAY_SHADOW,
         button_primary_shadow_hover=CLAY_SHADOW,
         button_primary_shadow_active=CLAY_SHADOW_PRESSED,
-        color_accent="#FF9F43",
-        color_accent_soft="#FFE9D6",
+        color_accent="#2563EB",
+        color_accent_soft="#EFF6FF",
     )
-    # Claymorphism trên nền tối khó giữ tương phản, nên chế độ tối dùng lại token sáng.
     for name in list(vars(theme)):
         if name.endswith("_dark") and hasattr(theme, name[: -len("_dark")]):
             setattr(theme, name, getattr(theme, name[: -len("_dark")]))
@@ -1022,7 +1137,7 @@ def _hero_html(
     seq2seq_chip = (
         '<span class="float-chip float-chip-bottom">'
         '<span class="float-chip-icon"></span>'
-        "<span>PhoWhisper<small>Seq2Seq</small></span></span>"
+        "<span>Whisper fine-tuned<small>Seq2Seq</small></span></span>"
         if "whisper_fine_tuned" in model_values
         else ""
     )
@@ -1033,11 +1148,12 @@ def _hero_html(
       <div class="hero-copy">
         <div class="hero-topline">
           <p class="eyebrow-chip"><span class="chip-dot" aria-hidden="true"></span>Vietnamese ASR Benchmark</p>
+          <span class="status-pill">Đề tài 19 · Học Sâu</span>
           <span class="status-pill">{html.escape(RUNTIME_COPY[runtime]["badge"])}</span>
           <span class="status-pill status-pill-sky">{model_count} model khả dụng</span>
         </div>
         <h1>Vietnamese AI <span class="accent">Speech Recognition</span></h1>
-        <p class="hero-subtitle">Nhận dạng tiếng nói tiếng Việt và so sánh Wav2Vec2 CTC với PhoWhisper Seq2Seq trên cùng một tệp âm thanh, kèm WER/CER khi có transcript tham chiếu.</p>
+        <p class="hero-subtitle"><strong>Nhận dạng tiếng nói tiếng Việt tự động chuyển thành văn bản (ASR)</strong> — <em>Automatic Speech Recognition for Vietnamese Language</em>. So sánh <strong>Wav2Vec2-Vietnamese</strong> và <strong>Whisper fine-tuned</strong> trên cùng tệp âm thanh, kèm WER/CER khi có transcript tham chiếu.</p>
         <nav class="hero-actions" aria-label="Lối tắt">
           <a class="clay-link clay-link-primary" href="#asr-input">Bắt đầu nhận dạng</a>
           <a class="clay-link clay-link-ghost" href="#asr-metrics">Xem chỉ số</a>
@@ -1049,7 +1165,7 @@ def _hero_html(
         </div>
       </div>
       <div class="hero-visual" aria-hidden="true">
-        <span class="float-chip float-chip-top"><span class="float-chip-icon"></span><span>Wav2Vec2<small>CTC</small></span></span>
+        <span class="float-chip float-chip-top"><span class="float-chip-icon"></span><span>Wav2Vec2-Vietnamese<small>CTC</small></span></span>
         <svg viewBox="0 0 316 160" focusable="false">{bars}</svg>
         {seq2seq_chip}
       </div>
@@ -1100,9 +1216,9 @@ def build_demo(
                     )
                     file_info = gr.Markdown(EMPTY_FILE_INFO)
                     gr.Markdown(
-                        "Tệp hỗ trợ: WAV, FLAC, OGG, MP3, M4A (tùy codec hệ thống). "
+                        "Tệp hỗ trợ: WAV, FLAC, OGG, MP3, M4A, AAC, WEBM, OPUS, MP4 (tự động giải mã qua SoundFile / FFmpeg). "
                         "**Không giới hạn thời lượng** trong demo; audio dài được chia thành "
-                        f"các đoạn tối đa {chunk_seconds:g} giây. "
+                        f"các đoạn tối đa {chunk_seconds:g} giây (ưu tiên cắt tại khoảng nghỉ câu). "
                         "Kích thước tệp tối đa: 100 MB.",
                         elem_classes="limits-note",
                     )
@@ -1143,6 +1259,13 @@ def build_demo(
                         size="lg",
                         elem_classes="primary-action",
                     )
+                    compare_button = gr.Button(
+                        COMPARE_LABEL,
+                        variant="secondary",
+                        size="md",
+                        elem_classes="secondary-action",
+                        visible=len(model_choices) > 1,
+                    )
             with gr.Column(elem_id="asr-output", elem_classes="clay-card"):
                 gr.HTML(
                     _section_heading(
@@ -1160,6 +1283,7 @@ def build_demo(
                     interactive=False,
                     elem_classes="result-box",
                 )
+                comparison_output = gr.Markdown("", elem_id="asr-comparison")
             with gr.Column(elem_id="asr-metrics", elem_classes="clay-card"):
                 gr.HTML(
                     _section_heading(
@@ -1203,6 +1327,25 @@ def build_demo(
             # .then chạy cả khi bước trước lỗi, nên nút luôn được mở lại.
             fn=lambda: gr.Button(value=RECOGNIZE_LABEL, interactive=True),
             outputs=recognize,
+            queue=False,
+            show_progress="hidden",
+        )
+        compare_button.click(
+            fn=lambda: gr.Button(value=COMPARING_LABEL, interactive=False),
+            outputs=compare_button,
+            queue=False,
+            show_progress="hidden",
+        ).then(
+            fn=lambda path, ref: compare_models_for_ui(
+                path, ref, config_path=config_path
+            ),
+            inputs=[audio, reference],
+            outputs=comparison_output,
+            show_progress="full",
+            show_progress_on=[comparison_output],
+        ).then(
+            fn=lambda: gr.Button(value=COMPARE_LABEL, interactive=True),
+            outputs=compare_button,
             queue=False,
             show_progress="hidden",
         )

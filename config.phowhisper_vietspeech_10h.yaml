@@ -4,14 +4,15 @@ project:
 
 model:
   name: checkpoints/vivos_cv21_phowhisper_adaptation/best
-  display_name: PhoWhisper Base — VietSpeech 10h
-  adaptation_disclosure: PhoWhisper VietSpeech 10h đã sẵn sàng; checkpoint mới được đánh giá độc lập, không bảo đảm độ chính xác 100%.
+  display_name: Whisper fine-tuned
+  adaptation_disclosure: Whisper fine-tuned (Mozilla Common Voice VN + VIVOS + VietSpeech) đã sẵn sàng; được đánh giá độc lập, không bảo đảm độ chính xác 100%.
   task: transcribe
   language: Vietnamese
   sample_rate: 16000
 
 wav2vec2_model:
   name: nguyenvulebinh/wav2vec2-base-vietnamese-250h
+  display_name: Wav2Vec2-Vietnamese
   revision: 69e9000591623e5a4fc2f502407860bcdc0de0b2
   architecture: wav2vec2-ctc
   sample_rate: 16000
@@ -36,6 +37,8 @@ data:
 
 text_normalization:
   domain_codes: [ST23D]
+  phrase_corrections:
+    "xin chờ tất cả": "xin chào tất cả"
 
 training:
   epochs: 1

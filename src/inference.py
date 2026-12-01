@@ -14,11 +14,18 @@ import numpy as np
 
 from .model_utils import load_wav2vec2_components, load_whisper_components
 from .preprocessing import (
+    SPOKEN_CODE_UNIGRAMS,
     load_audio,
     normalize_domain_codes,
     normalize_domain_phrases,
     normalize_transcript,
     preprocess_audio,
+)
+
+_DEFAULT_UNIGRAM_MANIFEST_CANDIDATES = (
+    "data/processed/vivos_cv21_vietspeech_10h/train.jsonl",
+    "data/processed/vivos_cv21/train.jsonl",
+    "data/processed/train.jsonl",
 )
 
 
@@ -76,10 +83,27 @@ def build_wav2vec2_decoder(processor, model, model_config: Mapping[str, Any]):
     language_model_path = _kenlm_compatible_path(
         str(decoder_config.get("language_model_path", ""))
     )
+    domain_codes = [str(code) for code in decoder_config.get("domain_codes", [])]
     unigrams_manifest = str(decoder_config.get("unigrams_manifest", "")).strip()
-    unigrams = (
-        load_decoder_unigrams(unigrams_manifest) if unigrams_manifest else None
-    )
+    if unigrams_manifest:
+        unigrams_list = load_decoder_unigrams(unigrams_manifest)
+    else:
+        unigrams_list = None
+        if decoder_config.get("auto_discover_unigrams", False):
+            for candidate in _DEFAULT_UNIGRAM_MANIFEST_CANDIDATES:
+                if Path(candidate).is_file():
+                    unigrams_list = load_decoder_unigrams(candidate)
+                    break
+    if unigrams_list is not None and domain_codes:
+        augmented = set(unigrams_list)
+        augmented.update(SPOKEN_CODE_UNIGRAMS)
+        for code in domain_codes:
+            normalized_code = normalize_transcript(str(code), reject_empty=False)
+            if normalized_code:
+                augmented.update(normalized_code.split())
+        unigrams = sorted(augmented)
+    else:
+        unigrams = unigrams_list
     vocab_size = int(model.config.vocab_size)
     labels = [""] * vocab_size
     for token, token_id in processor.tokenizer.get_vocab().items():
@@ -96,7 +120,7 @@ def build_wav2vec2_decoder(processor, model, model_config: Mapping[str, Any]):
         decoder,
         "ctc_beam_search_4gram",
         int(decoder_config.get("beam_width", 100)),
-        [str(code) for code in decoder_config.get("domain_codes", [])],
+        domain_codes,
     )
 
 
